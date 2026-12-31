@@ -1,0 +1,215 @@
+name: Check lazy empty wells on sparse plates
+on:
+  push:
+    branches: ['verify/share-lazy-wells-41a4838']
+permissions:
+  contents: read
+jobs:
+  plate:
+    if: github.repository == 'star-explosion/ome-zarr-py'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.12'
+            dask: 'dask==2025.2.0'
+          - python: '3.14'
+            dask: 'dask'
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 6f3b0514e2d7dfeeb0ad6845d60a01d35b1f8547
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Confirm checkout and install test dependencies
+        id: install
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 6f3b0514e2d7dfeeb0ad6845d60a01d35b1f8547
+          test "$(git rev-parse HEAD^)" = 41a4838d08f62eb62c1c0cdad0d6f01c9d2da87b
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          git worktree add --detach ../before HEAD^
+          python -VV
+          lscpu | grep 'Model name'
+          export SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0
+          python -m pip install -e . '${{ matrix.dask }}' pytest pytest-cov pooch 'ruff==0.17.4' 'black==26.10.1'
+          python -m pip list
+          python -m pip check
+      - name: Compare HCS reader behavior across formats, axes and chunk sizes
+        id: plates
+        run: |
+          set -euo pipefail
+          cat > check_plate.py <<'PY'
+          import gc, importlib.util, json, logging, resource, statistics as st
+          import subprocess, sys, time, tracemalloc
+          from pathlib import Path
+          import dask, dask.array as da, numpy as np, zarr
+          from ome_zarr import reader
+          from ome_zarr.io import parse_url
+          from ome_zarr.format import FormatV04, FormatV05
+          from ome_zarr.writer import write_image, write_plate_metadata, write_well_metadata
+          
+          logging.getLogger('ome_zarr').setLevel(logging.ERROR)
+          root=Path.cwd()
+          assert Path(reader.__file__).resolve()==root/'ome_zarr/reader.py'
+          spec=importlib.util.spec_from_file_location('ome_zarr.reader_before',root.parent/'before/ome_zarr/reader.py')
+          before=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=before
+          spec.loader.exec_module(before)
+          mods=[before,reader]
+          if sys.argv[1]!='peak':
+              print('ENV',dask.__version__,np.__version__,zarr.__version__,before.__file__,reader.__file__)
+          def make(name,n,m,index,shape,dtype,fmt,scales):
+              rows=[chr(65+i) for i in range(n)]
+              cols=[str(i+1) for i in range(m)]
+              paths=[rows[i//m]+'/'+cols[i%m] for i in index]
+              f=str(root/(name+'.zarr'))
+              z=zarr.open_group(f,mode='w',zarr_format=fmt.zarr_format)
+              write_plate_metadata(z,rows,cols,paths,fmt=fmt)
+              for value,path in enumerate(paths,1):
+                  y,x=path.split('/')
+                  well=z.require_group(y).require_group(x)
+                  write_well_metadata(well,['0'],fmt=fmt)
+                  img=well.require_group('0')
+                  tile=np.full(shape,value,dtype=dtype)
+                  write_image(tile,img,fmt=fmt,axes='tczyx'[-len(shape):],scale_factors=scales)
+              return f
+          def read(k,f):
+              return list(mods[k].Reader(parse_url(f))())[0]
+          def signature(node):
+              return [(a.shape,str(a.dtype),a.chunks)for a in node.data]
+          if sys.argv[1]=='peak':
+              k=int(sys.argv[2])
+              f=sys.argv[3]
+              def mem():
+                  proc=Path('/proc/self/status').read_text().splitlines()
+                  return [int(next(l for l in proc if l.startswith(k+':')).split()[1])/1024 for k in ['VmRSS','VmHWM']]
+              initial=mem()
+              base=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+              tracemalloc.start()
+              got=read(k,f)
+              current,high=tracemalloc.get_traced_memory()
+              tracemalloc.stop()
+              after=mem()
+              peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+              assert got.data[0].shape[-2:]==(8*2048,12*2048)
+              print(json.dumps([base/1024,peak/1024,current/2**20,high/2**20,*initial,*after]))
+          elif sys.argv[1]=='check':
+              count=0
+              for fmt in [FormatV04(),FormatV05()]:
+                  for label,n,m,idx,shape,dt in [
+                          ('gap',3,4,[0,1,3,5,6,8,10,11],(64,96),'uint8'),
+                          ('first_empty',2,3,[2,4],(2,64,80),'uint16'),
+                          ('empty_row',3,3,[1,8],(1,2,1,64,64),'float32'),
+                          ('full',2,2,[0,1,2,3],(64,64),'uint16'),
+                          ('one',1,1,[0],(64,64),'uint8'),
+                          ('column',4,1,[1,3],(2,1,64,64),'uint8')]:
+                      print('CASE',fmt.version,label,dt)
+                      f=make('example_'+fmt.version+'_'+label,n,m,idx,shape,dt,fmt,[2,4])
+                      for chunk in ['128MiB','2KiB']:
+                          with dask.config.set({'array.chunk-size':chunk,'scheduler':'synchronous'}):
+                              a,b=[read(k,f) for k in [0,1]]
+                              assert a.metadata==b.metadata
+                              assert len(a.data)==len(b.data)==3
+                              assert signature(a)==signature(b),(signature(a),signature(b))
+                              for level,(x,y)in enumerate(zip(a.data,b.data)):
+                                  assert isinstance(y,da.Array) and y.dtype==np.dtype(dt)
+                                  u,v=x.compute(),y.compute()
+                                  np.testing.assert_array_equal(u,v,strict=True)
+                                  h,w=u.shape[-2]//n,u.shape[-1]//m
+                                  assert v.shape==shape[:-2]+(n*h,m*w)
+                                  for i in range(n*m):
+                                      r,c=divmod(i,m)
+                                      sl=(...,slice(r*h,(r+1)*h),slice(c*w,(c+1)*w))
+                                      if i not in idx:
+                                          assert not v[sl].any()
+                                      elif level==0:
+                                          assert (v[sl]==idx.index(i)+1).all()
+                                  np.testing.assert_array_equal(y[...,h//2:h+1,w//2:w+1].compute(),u[...,h//2:h+1,w//2:w+1],strict=True)
+                                  count+=1
+                      print('MATCH',fmt.version,label,count)
+              print('LEVELS',count)
+              # Count calls to the Dask constructor only here, not in timed regions.
+              f=make('missing',3,4,[0,1],(64,64),'uint16',FormatV04(),[2,4])
+              full=make('present',2,2,[0,1,2,3],(64,64),'uint16',FormatV04(),[2,4])
+              import unittest.mock as mock
+              for folder,expected in [(f,3),(full,0)]:
+                  with mock.patch.object(da,'zeros',wraps=da.zeros) as zeros:
+                      node=read(1,folder)
+                      print('CONSTRUCTORS',folder,zeros.call_count,expected)
+                      assert zeros.call_count==expected
+                  assert len(node.data)==3
+          elif sys.argv[1]=='bench':
+              for name,n,m,idx,w in [('full',3,4,list(range(12)),256),('small',3,4,[0,1,3,5,6,8,10,11],256),('sparse',8,12,[0,1],2048)]:
+                  f=make(name,n,m,idx,(1,1,1,w,w),'uint16',FormatV04(),[2,4,8,16])
+                  raw=[[],[]]
+                  ref=None
+                  for j in range(-2,12):
+                      for k in ([0,1] if j%2==0 else [1,0]):
+                          gc.collect()
+                          start=time.perf_counter_ns()
+                          node=read(k,f)
+                          split=time.perf_counter_ns()
+                          image=node.data[-1].compute(scheduler='synchronous')
+                          stop=time.perf_counter_ns()
+                          if ref is None:
+                              ref=signature(node),image.copy()
+                              assert len(node.data)==5
+                          assert signature(node)==ref[0]
+                          np.testing.assert_array_equal(image,ref[1],strict=True)
+                          assert image.shape[-2:]==(n*w//16,m*w//16)
+                          assert image[0,0,0,0,0]>0
+                          if name=='sparse':assert not image[...,w//16:,:].any()
+                          if j>=0:raw[k].append([(split-start)/1e6,(stop-start)/1e6])
+                          del node,image
+                  print('RAW',name,json.dumps(raw))
+                  for i in [0,1]:
+                      a,b=[[t[i]for t in group]for group in raw]
+                      print('BENCH',name,i,st.median(a),st.median(b),st.median(100-100*y/x for x,y in zip(a,b)),sum(y<x for x,y in zip(a,b)))
+          elif sys.argv[1]=='peaks':
+              f=str(root/'sparse.zarr')
+              pairs=[[],[]]
+              for j in range(4):
+                  for k in ([0,1] if j%2==0 else [1,0]):
+                      out=subprocess.check_output([sys.executable,'check_plate.py','peak',str(k),f],text=True)
+                      pairs[k].append(json.loads(out.splitlines()[-1]))
+              print('FRESH',json.dumps(pairs))
+              print('MEDIANS',json.dumps([[st.median(t)for t in zip(*g)]for g in pairs]))
+          PY
+          python -u check_plate.py check
+      - name: Compare full Reader calls and thumbnail requests on disk
+        if: ${{ !cancelled() && steps.plates.outcome == 'success' && matrix.python == '3.14' }}
+        run: |
+          set -euo pipefail
+          python -u check_plate.py bench
+          python -u check_plate.py peaks
+      - name: Run HCS tests on both revisions and check style
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          for folder in ../before .; do
+            (cd "$folder"
+              export PYTHONPATH="$PWD"
+              python -c 'from ome_zarr import reader; from pathlib import Path; print(reader.__file__); assert Path(reader.__file__).resolve()==Path("ome_zarr/reader.py").resolve()'
+              python -m pytest -q tests/test_reader.py::TestHCSReader tests/test_node.py::TestHCSNode
+            )
+          done
+          ruff check ome_zarr/reader.py
+          black --check ome_zarr/reader.py
+      - name: Run related I/O tests without the remote legacy and image examples
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python -m pytest -q --tb=short tests/test_io.py tests/test_node.py tests/test_writer.py tests/test_reader.py -k "not class_reader"
+          git diff --exit-code HEAD -- ome_zarr/reader.py
