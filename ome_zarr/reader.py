@@ -4,6 +4,7 @@ import logging
 import math
 from abc import ABC
 from collections.abc import Iterator
+from functools import cache
 from typing import Any, Optional, TypeVar, Union, cast, overload
 
 import dask.array as da
@@ -537,6 +538,10 @@ class Plate(Spec):
     def get_stitched_grid(self, level: int, tile_shape: tuple) -> da.core.Array:
         LOGGER.debug("get_stitched_grid() level: %s, tile_shape: %s", level, tile_shape)
 
+        @cache
+        def empty_tile() -> da.core.Array:
+            return da.zeros(tile_shape, dtype=self.numpy_type)
+
         def get_tile(row: int, col: int) -> da.core.Array:
             """tile_name is 'level,z,c,t,row,col'"""
 
@@ -544,7 +549,7 @@ class Plate(Spec):
             well_path = f"{self.row_names[row]}/{self.col_names[col]}"
             if well_path not in self.well_paths:
                 LOGGER.debug("empty well: %s", well_path)
-                return np.zeros(tile_shape, dtype=self.numpy_type)
+                return empty_tile()
 
             path = self.get_tile_path(level, row, col)
             LOGGER.debug("creating tile... %s with shape: %s", path, tile_shape)
@@ -554,7 +559,7 @@ class Plate(Spec):
                 data = self.zarr.load(path)
             except ValueError:
                 LOGGER.exception("Failed to load %s", path)
-                data = da.zeros(tile_shape, dtype=self.numpy_type)
+                data = empty_tile()
             return data
 
         lazy_rows = []
