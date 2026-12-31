@@ -1,0 +1,163 @@
+name: Check missing and unreadable wells and peak RSS
+on:
+  push:
+    branches: ['verify/well-load-errors-6f3b051']
+permissions:
+  contents: read
+jobs:
+  plate:
+    if: github.repository == 'star-explosion/ome-zarr-py'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: '3.13'
+            dask: 'dask'
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 6f3b0514e2d7dfeeb0ad6845d60a01d35b1f8547
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Confirm checkout and install test dependencies
+        id: install
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 6f3b0514e2d7dfeeb0ad6845d60a01d35b1f8547
+          test "$(git rev-parse HEAD^)" = 41a4838d08f62eb62c1c0cdad0d6f01c9d2da87b
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          git worktree add --detach ../before HEAD^
+          python -VV
+          lscpu | grep 'Model name'
+          export SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0
+          python -m pip install -e . '${{ matrix.dask }}'
+          python -m pip list
+          python -m pip check
+      - name: Compare failed reads, missing wells and zero tiles
+        run: |
+          set -euo pipefail
+          cat > mixed.py <<'PY'
+          import gc, importlib.util, json, logging, resource, statistics as st
+          import subprocess, sys, time, tracemalloc
+          from pathlib import Path
+          import dask, dask.array as da, numpy as np, zarr
+          from ome_zarr import reader
+          from ome_zarr.io import parse_url
+          from ome_zarr.format import FormatV04, FormatV05
+          from ome_zarr.writer import write_image, write_plate_metadata, write_well_metadata
+          
+          logging.getLogger('ome_zarr').setLevel(logging.ERROR)
+          root=Path.cwd()
+          assert Path(reader.__file__).resolve()==root/'ome_zarr/reader.py'
+          spec=importlib.util.spec_from_file_location('ome_zarr.reader_before',root.parent/'before/ome_zarr/reader.py')
+          before=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=before
+          spec.loader.exec_module(before)
+          mods=[before,reader]
+          if sys.argv[1]!='peak':
+              print('ENV',dask.__version__,np.__version__,zarr.__version__,before.__file__,reader.__file__)
+          def make(name,n,m,index,shape,dtype,fmt,scales):
+              rows=[chr(65+i) for i in range(n)]
+              cols=[str(i+1) for i in range(m)]
+              paths=[rows[i//m]+'/'+cols[i%m] for i in index]
+              f=str(root/(name+'.zarr'))
+              z=zarr.open_group(f,mode='w',zarr_format=fmt.zarr_format)
+              write_plate_metadata(z,rows,cols,paths,fmt=fmt)
+              for value,path in enumerate(paths,1):
+                  y,x=path.split('/')
+                  well=z.require_group(y).require_group(x)
+                  write_well_metadata(well,['0'],fmt=fmt)
+                  img=well.require_group('0')
+                  tile=np.full(shape,value,dtype=dtype)
+                  write_image(tile,img,fmt=fmt,axes='tczyx'[-len(shape):],scale_factors=scales)
+              return f
+          def read(k,f):
+              return list(mods[k].Reader(parse_url(f))())[0]
+          def signature(node):
+              return [(a.shape,str(a.dtype),a.chunks)for a in node.data]
+          if sys.argv[1]=='peak':
+              k=int(sys.argv[2])
+              f=sys.argv[3]
+              def mem():
+                  proc=Path('/proc/self/status').read_text().splitlines()
+                  return [int(next(l for l in proc if l.startswith(k+':')).split()[1]) / 1024 for k in ['VmRSS','VmHWM']]
+              initial=mem()
+              node=read(k,f)
+              opened=mem()
+              thumb=node.data[-1].compute(scheduler='synchronous')
+              final=mem()
+              assert node.data[0].shape[-2:]==(8*2048,12*2048)
+              assert thumb.shape[-2:]==(8*128,12*128)
+              assert not thumb[...,128:,:].any()
+              print(json.dumps(initial+opened+final))
+          elif sys.argv[1]=='peaks':
+              pairs=[[],[]]
+              f=str(root/'sparse.zarr')
+              for j in range(4):
+                  for k in ([0,1] if j%2==0 else [1,0]):
+                      out=subprocess.check_output([sys.executable,'mixed.py','peak',str(k),f],text=True)
+                      pairs[k].append(json.loads(out.splitlines()[-1]))
+              print('FRESH',json.dumps(pairs))
+              print('MEDIANS',json.dumps([[st.median(t)for t in zip(*g)]for g in pairs]))
+          elif sys.argv[1]=='mixed':
+              from ome_zarr.io import ZarrLocation
+              from unittest.mock import patch
+              orig=ZarrLocation.load
+              class Errors(logging.Handler):
+                  def emit(self, record):
+                      trace.append((record.getMessage(), record.exc_info[0].__name__ if record.exc_info else None))
+              log=logging.getLogger('ome_zarr.reader')
+              log.addHandler(Errors())
+              log.setLevel(logging.ERROR)
+              log.propagate=False
+              def tracked(self,subpath=''):
+                  loads.append(subpath)
+                  if subpath.startswith('A/3/') or subpath.startswith('B/2/'):
+                      raise ValueError('intentional load failure')
+                  return orig(self,subpath)
+              total=0
+              for fmt in [FormatV04(),FormatV05()]:
+                  for name,stored in [('both',[0,2,4,5]),('all_present',list(range(6)))]:
+                      f=make('plate'+name+fmt.version,2,3,stored,(2,1,64,96),'uint16',fmt,[2,4])
+                      for chunks in ['128MiB','2KiB']:
+                          ref=None
+                          with dask.config.set({'array.chunk-size':chunks}),patch.object(ZarrLocation,'load',tracked):
+                              for k in [0,1]:
+                                  loads,trace=[],[]
+                                  node=read(k,f)
+                                  assert len(trace)==6 and all(e[0].startswith('Failed to load ')and e[1]=='ValueError'for e in trace),trace
+                                  assert not any(p.startswith(('A/2/','B/1/'))for p in loads) if name=='both' else True
+                                  assert len(node.data)==3
+                                  if ref is None:ref=(loads,trace,signature(node),node.metadata)
+                                  assert (loads,trace,signature(node),node.metadata)==ref
+                                  for level,y in enumerate(node.data):
+                                      h,w=64>>level,96>>level
+                                      got=y.compute(scheduler='threads',num_workers=2)
+                                      assert got.dtype==np.dtype('uint16') and got.shape==(2,1,h*2,w*3)
+                                      for i in range(6):
+                                          r,c=divmod(i,3)
+                                          sl=(...,slice(r*h,(r+1)*h),slice(c*w,(c+1)*w))
+                                          expected=0 if i in (2,4) or i not in stored else stored.index(i)+1
+                                          assert (got[sl]==expected).all(),(i,k,level,expected,np.unique(got[sl]))
+                                      assert not y[...,0:h,2*w:3*w].compute(scheduler='synchronous').any()
+                                      total+=1
+                          print('MIX',fmt.version,name,chunks,len(trace),len(loads),total)
+              assert total==48
+              print('MIXED_OK',total)
+              make('sparse',8,12,[0,1],(1,1,1,2048,2048),'uint16',FormatV04(),[2,4,8,16])
+          
+          PY
+          python -u mixed.py mixed
+      - name: Measure fresh process high water marks without tracing
+        run: python -u mixed.py peaks
